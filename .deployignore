@@ -1,0 +1,16 @@
+# Files that must NOT be served on the live site (used by .github/workflows/publish.yml:
+#   rsync -a --exclude-from=.deployignore ./ _site/ ). Leading "/" = repo root only.
+/.git/
+/.github/
+/.gitignore
+/.deployignore
+/tools/
+/_content/
+/_screenshots/
+/_build-notes.md
+/_blog-calendar.md
+/README.md
+__pycache__/
+*.pyc
+.DS_Store
+/__*.html

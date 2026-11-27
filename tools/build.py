@@ -10,7 +10,8 @@ Source content lives in _content/ (ignored by GitHub Pages because of the unders
 Each source file = one line of JSON metadata, then the HTML body.
 Page keys:  slug, title, description, excerpt, h1, eyebrow, kind ("service"|"areas"|"legal"),
             service_name, related (list of blog slugs), cta ("quote"|"booking")
-Post keys:  slug, title, description, excerpt, h1, date (YYYY-MM-DD), modified, image, image_w,
+Post keys:  slug, title, description, excerpt, h1, date ("YYYY-MM-DD HH:MM", Europe/London publish
+            time; a bare "YYYY-MM-DD" means 09:00), modified, image, image_w,
             image_h, image_alt, related (blog slugs), pages (page slugs), n (post number, breaks
             same-day ties so the older post stays older)
 Area keys:  slug, title, description, excerpt, h1, area_name, area_type ("AdministrativeArea"|"City"),
@@ -25,20 +26,42 @@ Links in bodies are written root-relative ("/blog/x.html", "/#contact"); the bui
 them relative to the output page, and drops links to blog posts that don't exist yet
 (the link text stays), so it's safe to reference posts before they're written.
 
+Scheduled publishing: a post is only built once its publish datetime (Europe/London) is <= now.
+Queued (future) posts get no HTML file (a stale one from a preview is deleted) and appear nowhere:
+not in the blog index, homepage latest, related blocks, sitemap or any internal link.
+Override "now" for testing:  BUILD_NOW="2027-01-15 12:00" python3 tools/build.py
+The build is deterministic (no "today" timestamps), so running it twice gives no git diff.
+
 Run:  python3 tools/build.py
 """
 import html
 import json
+import os
 import re
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent.parent
 SITE = "https://homewatersoftener.co.uk"
 BRAND = "HomeWaterSoftener"
 PHONE = "020 3633 6064"
 TEL = "tel:+442036336064"
-TODAY = date.today().isoformat()
+LONDON = ZoneInfo("Europe/London")
+DEFAULT_OG = ("assets/img/og-image.png", 1200, 630)
+
+
+def parse_local(s):
+    """'YYYY-MM-DD HH:MM' (or 'YYYY-MM-DD' = 09:00) in Europe/London -> aware datetime."""
+    s = s.strip().replace("T", " ")
+    fmt = "%Y-%m-%d %H:%M" if " " in s else "%Y-%m-%d"
+    dt = datetime.strptime(s, fmt)
+    if fmt == "%Y-%m-%d":
+        dt = dt.replace(hour=9)
+    return dt.replace(tzinfo=LONDON)
+
+
+NOW = parse_local(os.environ["BUILD_NOW"]) if os.environ.get("BUILD_NOW") else datetime.now(LONDON)
 
 
 # ---------------------------------------------------------------- content loading
@@ -52,8 +75,24 @@ def load(folder):
     return items
 
 
+def prep_post(p):
+    p["published_dt"] = parse_local(p["date"])
+    p["date"] = p["published_dt"].date().isoformat()  # date part, used for the visible byline
+    mod = parse_local(p["modified"]) if p.get("modified") else p["published_dt"]
+    if len(p.get("modified", "")) == 10:  # date-only: same clock time as publishing
+        mod = mod.replace(hour=p["published_dt"].hour, minute=p["published_dt"].minute)
+    p["modified_dt"] = max(mod, p["published_dt"])
+    p["modified"] = p["modified_dt"].date().isoformat()
+    p["iso_published"] = p["published_dt"].isoformat()
+    p["iso_modified"] = p["modified_dt"].isoformat()
+    return p
+
+
 PAGES = load("pages")
-POSTS = sorted(load("blog"), key=lambda p: (p["date"], p.get("n", 0)), reverse=True)  # newest first
+ALL_POSTS = [prep_post(p) for p in load("blog")]
+POSTS = sorted((p for p in ALL_POSTS if p["published_dt"] <= NOW),
+               key=lambda p: (p["published_dt"], p.get("n", 0)), reverse=True)  # published only, newest first
+QUEUED = sorted((p for p in ALL_POSTS if p["published_dt"] > NOW), key=lambda p: p["published_dt"])
 AREA_SRC = load("areas")
 AREA_HUB = next((a for a in AREA_SRC if a["slug"] == "index"), None)
 AREA_PAGES = [a for a in AREA_SRC if a["slug"] != "index"]
@@ -62,6 +101,9 @@ AREA_ORDER = ["west-london", "north-london", "south-london", "east-london", "sur
 AREA_PAGES.sort(key=lambda a: AREA_ORDER.index(a["slug"]) if a["slug"] in AREA_ORDER else 99)
 POST_SLUGS = {p["slug"] for p in POSTS}
 PAGE_BY_SLUG = {p["slug"]: p for p in PAGES}
+# Stand-in for "today" that only changes when content changes (keeps the build deterministic):
+# the newest page/area modified date or published post date.
+TODAY = max([p.get("modified", "") for p in PAGES + AREA_SRC] + [p["modified"] for p in POSTS] + ["2026-10-19"])
 
 
 def fmt_date(iso):
@@ -445,6 +487,8 @@ AREAS = ["London", "Surrey", "Kent", "Essex", "Hertfordshire", "Buckinghamshire"
 
 
 def post_card(p, prefix, heading="h3"):
+    if not (ROOT / p["thumb"]).is_file():
+        p = dict(p, thumb=DEFAULT_OG[0], thumb_w=DEFAULT_OG[1], thumb_h=DEFAULT_OG[2])
     return f"""<article class="post-card">
           <a class="post-card-img" href="{prefix}blog/{p['slug']}.html" tabindex="-1" aria-hidden="true">
             <img src="{prefix}{p['thumb']}" width="{p['thumb_w']}" height="{p['thumb_h']}" alt="" loading="lazy" />
@@ -571,19 +615,29 @@ def build_post(p):
     prefix = "../"
     canonical = f"{SITE}/blog/{p['slug']}.html"
     title = full_title(p["title"])
-    img_abs = f"{SITE}/{p['image']}"
+    # The post image (rendered locally and committed) doubles as the OG image. If it's missing
+    # (e.g. forgotten in a commit), fall back to the site default rather than failing in CI.
+    if (ROOT / p["image"]).is_file():
+        img, img_w, img_h = p["image"], p["image_w"], p["image_h"]
+        figure = (f'<figure class="post-figure">\n            <img src="{prefix}{img}" width="{img_w}" height="{img_h}" '
+                  f'alt="{esc(p["image_alt"])}" />\n          </figure>')
+    else:
+        print(f"WARNING missing image for {p['slug']}: {p['image']} (using default OG image)")
+        img, img_w, img_h = DEFAULT_OG
+        figure = ""
+    img_abs = f"{SITE}/{img}"
     crumbs_html, crumbs_ld = breadcrumbs(prefix, [("Home", "../", f"{SITE}/"), ("Advice", "./", f"{SITE}/blog/"),
                                                   (p["h1"], None, canonical)])
     ld = [{"@context": "https://schema.org", "@type": "BlogPosting", "headline": p["h1"],
-           "description": p["description"], "datePublished": p["date"], "dateModified": p.get("modified", p["date"]),
+           "description": p["description"], "datePublished": p["iso_published"], "dateModified": p["iso_modified"],
            "author": {"@type": "Organization", "name": "HomeWaterSoftener.co.uk", "url": f"{SITE}/"},
-           "publisher": PUBLISHER, "image": {"@type": "ImageObject", "url": img_abs, "width": p["image_w"], "height": p["image_h"]},
+           "publisher": PUBLISHER, "image": {"@type": "ImageObject", "url": img_abs, "width": img_w, "height": img_h},
            "mainEntityOfPage": {"@type": "WebPage", "@id": canonical}, "inLanguage": "en-GB"}, crumbs_ld]
     faqs = faqs_from(p["body"])
     if faqs:
         ld.append({"@context": "https://schema.org", "@type": "FAQPage", "mainEntity": faqs})
-    extra = (f'\n  <meta property="article:published_time" content="{p["date"]}" />'
-             f'\n  <meta property="article:modified_time" content="{p.get("modified", p["date"])}" />')
+    extra = (f'\n  <meta property="article:published_time" content="{p["iso_published"]}" />'
+             f'\n  <meta property="article:modified_time" content="{p["iso_modified"]}" />')
     body = relink(p["body"], prefix)
     out = f"""{head_html(prefix, title, p['description'], canonical, ld, og_type="article", image=img_abs, extra=extra)}
 <body>
@@ -601,9 +655,7 @@ def build_post(p):
     <section class="section section--page">
       <div class="container page-layout">
         <article class="prose">
-          <figure class="post-figure">
-            <img src="{prefix}{p['image']}" width="{p['image_w']}" height="{p['image_h']}" alt="{esc(p['image_alt'])}" />
-          </figure>
+          {figure}
           {body}
           <div class="post-cta">
             <h2>Want a hand with your water?</h2>
@@ -636,7 +688,7 @@ def build_blog_index():
     ld = [{"@context": "https://schema.org", "@type": "Blog", "name": "HomeWaterSoftener advice", "url": canonical,
            "description": desc, "publisher": PUBLISHER,
            "blogPost": [{"@type": "BlogPosting", "headline": p["h1"], "url": f"{SITE}/blog/{p['slug']}.html",
-                         "datePublished": p["date"]} for p in POSTS]}, crumbs_ld]
+                         "datePublished": p["iso_published"]} for p in POSTS]}, crumbs_ld]
     cards = "\n        ".join(post_card(p, prefix, "h2") for p in POSTS)
     out = f"""{head_html(prefix, title, desc, canonical, ld)}
 <body>
@@ -869,12 +921,25 @@ def build_sitemap():
         urls.append((f"{SITE}/areas/", AREA_HUB.get("modified", TODAY)))
     urls += [(f"{SITE}/areas/{a['slug']}.html", a.get("modified", TODAY)) for a in AREA_PAGES]
     urls.append((f"{SITE}/blog/", POSTS[0]["date"] if POSTS else TODAY))
-    urls += [(f"{SITE}/blog/{p['slug']}.html", p.get("modified", p["date"])) for p in POSTS]
+    urls += [(f"{SITE}/blog/{p['slug']}.html", p["modified"]) for p in POSTS]
     body = "\n".join(f"  <url>\n    <loc>{u}</loc>\n    <lastmod>{d}</lastmod>\n  </url>" for u, d in urls)
     write(ROOT / "sitemap.xml", f'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n{body}\n</urlset>\n')
 
 
+def remove_queued_output():
+    """Delete generated post files that shouldn't be live (queued posts, or posts whose source is gone)."""
+    keep = POST_SLUGS | {"index"}
+    for f in sorted((ROOT / "blog").glob("*.html")):
+        if f.stem not in keep:
+            f.unlink()
+            print("removed", f.relative_to(ROOT), "(not published yet)" if f.stem in {q["slug"] for q in QUEUED} else "(no source)")
+
+
 if __name__ == "__main__":
+    print(f"now (Europe/London): {NOW:%Y-%m-%d %H:%M}  published: {len(POSTS)}  queued: {len(QUEUED)}")
+    for q in QUEUED:
+        print(f"  queued: {q['slug']} -> {q['published_dt']:%Y-%m-%d %H:%M}")
+    remove_queued_output()
     for p in PAGES:
         build_page(p)
     for p in POSTS:
